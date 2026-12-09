@@ -1,0 +1,1 @@
+[AWS S3 Bucket] ──► [BRONZE: Raw Delta] ──► [SILVER 1: Filtered & Transformed] ──► [SILVER 2: Unified Master] ──► [GOLD: Fact, Dims & Business Marts] ──► [Power BI]
