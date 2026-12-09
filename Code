@@ -1,0 +1,251 @@
+from pyspark.sql import functions as F
+
+# Option A (Recommended): Using Unity Catalog External Location / IAM Role
+S3_SOURCE_PATH = "s3a://your-epl-bucket-name/raw-data/season-*.csv"
+
+# Option B: If using AWS Access Keys via Databricks Secrets (uncomment if needed)
+# spark.conf.set("fs.s3a.access.key", dbutils.secrets.get(scope="aws-keys", key="access-key"))
+# spark.conf.set("fs.s3a.secret.key", dbutils.secrets.get(scope="aws-keys", key="secret-key"))
+
+# Read all 33 CSVs from AWS S3 with schema evolution enabled
+bronze_df = (
+    spark.read
+    .option("header", "true")
+    .option("inferSchema", "false")  # Keep raw strings in Bronze to avoid data loss
+    .option("mergeSchema", "true")
+    .csv(S3_SOURCE_PATH)
+    .withColumn("source_file", F.col("_metadata.file_path"))
+    .withColumn("ingested_timestamp", F.current_timestamp())
+)
+
+# Save as Bronze Delta Table
+(
+    bronze_df.write
+    .format("delta")
+    .mode("overwrite")
+    .option("overwriteSchema", "true")
+    .saveAsTable("epl_bronze_matches")
+)
+
+print(f"✅ Bronze Load Complete: {spark.table('epl_bronze_matches').count():,} raw records ingested from AWS S3.")
+
+
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+bronze_df = spark.table("epl_bronze_matches")
+
+# ==========================================
+# SILVER 1: Filtering & Core Transformations
+# ==========================================
+# 1. Filter out corrupt/empty rows
+filtered_df = bronze_df.filter(
+    F.col("HomeTeam").isNotNull() &
+    F.col("AwayTeam").isNotNull() &
+    F.col("Date").isNotNull() &
+    F.col("FTR").isin("H", "D", "A")
+)
+
+# 2. Extract season label from S3 path (e.g., 'season-9394.csv' -> '1993-94')
+transformed_df = (
+    filtered_df
+    .withColumn("season_digits", F.regexp_extract(F.col("source_file"), r"season-(\d{4})\.csv", 1))
+    .withColumn(
+        "season",
+        F.when(
+            F.substring("season_digits", 1, 2).cast("int") >= 90,
+            F.concat(F.lit("19"), F.substring("season_digits", 1, 2), F.lit("-"), F.substring("season_digits", 3, 2))
+        ).otherwise(
+            F.concat(F.lit("20"), F.substring("season_digits", 1, 2), F.lit("-"), F.substring("season_digits", 3, 2))
+        )
+    )
+    # 3. Clean text fields
+    .withColumn("home_team", F.trim(F.col("HomeTeam")))
+    .withColumn("away_team", F.trim(F.col("AwayTeam")))
+    .withColumn("referee", F.coalesce(F.trim(F.col("Referee")), F.lit("Unknown")))
+    # 4. Standardize mixed date formats (dd/MM/yy and dd/MM/yyyy)
+    .withColumn(
+        "match_date",
+        F.coalesce(
+            F.try_to_date(F.col("Date"), "dd/MM/yyyy"),
+            F.try_to_date(F.col("Date"), "dd/MM/yy")
+        )
+    )
+)
+
+# 5. Cast match statistics safely (handles NULLs in pre-2000 seasons)
+stat_cols = ["FTHG", "FTAG", "HTHG", "HTAG", "HS", "AS", "HST", "AST", "HF", "AF", "HC", "AC", "HY", "AY", "HR", "AR"]
+for col_name in stat_cols:
+    if col_name in transformed_df.columns:
+        transformed_df = transformed_df.withColumn(col_name, F.col(col_name).cast("int"))
+    else:
+        transformed_df = transformed_df.withColumn(col_name, F.lit(None).cast("int"))
+
+# 6. Feature Engineering (Points, Total Goals, Goal Difference)
+silver_1_df = (
+    transformed_df
+    .withColumn("total_goals", F.col("FTHG") + F.col("FTAG"))
+    .withColumn("home_goal_diff", F.col("FTHG") - F.col("FTAG"))
+    .withColumn("home_points", F.when(F.col("FTR") == "H", 3).when(F.col("FTR") == "D", 1).otherwise(0))
+    .withColumn("away_points", F.when(F.col("FTR") == "A", 3).when(F.col("FTR") == "D", 1).otherwise(0))
+    .select(
+        "season", "match_date", "home_team", "away_team", "referee",
+        "FTHG", "FTAG", "FTR", "HTHG", "HTAG", "HTR",
+        "total_goals", "home_goal_diff", "home_points", "away_points",
+        "HS", "AS", "HST", "AST", "HF", "AF", "HC", "AC", "HY", "AY", "HR", "AR"
+    )
+)
+
+silver_1_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable("epl_silver_1_transformed")
+print(f"✅ Silver 1 Complete: {silver_1_df.count():,} filtered & transformed rows saved.")
+
+# ==========================================
+# SILVER 2: Combine All Seasons into Unified Master Table
+# ==========================================
+s1_df = spark.table("epl_silver_1_transformed")
+
+silver_2_df = (
+    s1_df
+    .dropDuplicates(["season", "match_date", "home_team", "away_team"])
+    .withColumn("start_year", F.substring("season", 1, 4).cast("int"))
+    .withColumn(
+        "league_era",
+        F.when(F.col("start_year") <= 1994, "22-Team Era (1993-1995)")
+         .when(F.col("start_year") <= 1999, "20-Team Pre-Stats Era (1995-2000)")
+         .otherwise("Modern Stats Era (2000-2026)")
+    )
+    .withColumn("match_id", F.row_number().over(Window.orderBy("match_date", "home_team")))
+)
+
+silver_2_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable("epl_silver_2_combined")
+print(f"✅ Silver 2 Complete: All 33 seasons combined into {silver_2_df.count():,} unified records.")
+
+
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+silver_2 = spark.table("epl_silver_2_combined")
+
+# ==========================================
+# 1. DIMENSION TABLES
+# ==========================================
+
+# Dim Teams
+dim_teams = (
+    silver_2.select(F.col("home_team").alias("team_name"))
+    .union(silver_2.select(F.col("away_team").alias("team_name")))
+    .distinct()
+    .withColumn("team_id", F.row_number().over(Window.orderBy("team_name")))
+    .select("team_id", "team_name")
+)
+dim_teams.write.format("delta").mode("overwrite").saveAsTable("epl_gold_dim_teams")
+
+# Dim Seasons
+dim_seasons = (
+    silver_2.groupBy("season", "start_year", "league_era")
+    .agg(
+        F.countDistinct("home_team").alias("total_clubs"),
+        F.count("*").alias("total_matches")
+    )
+    .withColumn("season_id", F.row_number().over(Window.orderBy("start_year")))
+    .select("season_id", "season", "start_year", "league_era", "total_clubs", "total_matches")
+)
+dim_seasons.write.format("delta").mode("overwrite").saveAsTable("epl_gold_dim_seasons")
+
+# Dim Referees
+dim_referees = (
+    silver_2.select(F.col("referee").alias("referee_name"))
+    .distinct()
+    .withColumn("referee_id", F.row_number().over(Window.orderBy("referee_name")))
+    .select("referee_id", "referee_name")
+)
+dim_referees.write.format("delta").mode("overwrite").saveAsTable("epl_gold_dim_referees")
+
+# ==========================================
+# 2. FACT TABLE (Grain: 1 Row per Match)
+# ==========================================
+fact_matches = (
+    silver_2.alias("m")
+    .join(dim_seasons.alias("s"), F.col("m.season") == F.col("s.season"), "left")
+    .join(dim_teams.alias("ht"), F.col("m.home_team") == F.col("ht.team_name"), "left")
+    .join(dim_teams.alias("at"), F.col("m.away_team") == F.col("at.team_name"), "left")
+    .join(dim_referees.alias("r"), F.col("m.referee") == F.col("r.referee_name"), "left")
+    .select(
+        F.col("m.match_id"),
+        F.col("m.match_date"),
+        F.col("s.season_id"),
+        F.col("ht.team_id").alias("home_team_id"),
+        F.col("at.team_id").alias("away_team_id"),
+        F.col("r.referee_id"),
+        F.col("m.FTHG").alias("home_goals"),
+        F.col("m.FTAG").alias("away_goals"),
+        F.col("m.FTR").alias("result"),
+        F.col("m.total_goals"),
+        F.col("m.home_points"),
+        F.col("m.away_points"),
+        F.col("m.HS").alias("home_shots"),
+        F.col("m.AS").alias("away_shots"),
+        F.col("m.HST").alias("home_shots_on_target"),
+        F.col("m.AST").alias("away_shots_on_target"),
+        F.col("m.HF").alias("home_fouls"),
+        F.col("m.AF").alias("away_fouls"),
+        F.col("m.HC").alias("home_corners"),
+        F.col("m.AC").alias("away_corners"),
+        F.col("m.HY").alias("home_yellow_cards"),
+        F.col("m.AY").alias("away_yellow_cards"),
+        F.col("m.HR").alias("home_red_cards"),
+        F.col("m.AR").alias("away_red_cards")
+    )
+)
+fact_matches.write.format("delta").mode("overwrite").saveAsTable("epl_gold_fact_matches")
+
+# ==========================================
+# 3. BUSINESS REQUIREMENTS MART (Season Standings & KPIs)
+# ==========================================
+# Unpivot Home & Away records to compute full league tables per season
+home_perf = silver_2.select(
+    "season", F.col("home_team").alias("team"),
+    F.lit(1).alias("played"),
+    F.when(F.col("FTR") == "H", 1).otherwise(0).alias("won"),
+    F.when(F.col("FTR") == "D", 1).otherwise(0).alias("drawn"),
+    F.when(F.col("FTR") == "A", 1).otherwise(0).alias("lost"),
+    F.col("FTHG").alias("gf"), F.col("FTAG").alias("ga"),
+    F.col("home_points").alias("points"),
+    F.col("HY").alias("yellow_cards"), F.col("HR").alias("red_cards")
+)
+
+away_perf = silver_2.select(
+    "season", F.col("away_team").alias("team"),
+    F.lit(1).alias("played"),
+    F.when(F.col("FTR") == "A", 1).otherwise(0).alias("won"),
+    F.when(F.col("FTR") == "D", 1).otherwise(0).alias("drawn"),
+    F.when(F.col("FTR") == "H", 1).otherwise(0).alias("lost"),
+    F.col("FTAG").alias("gf"), F.col("FTHG").alias("ga"),
+    F.col("away_points").alias("points"),
+    F.col("AY").alias("yellow_cards"), F.col("AR").alias("red_cards")
+)
+
+season_standings = (
+    home_perf.unionByName(away_perf)
+    .groupBy("season", "team")
+    .agg(
+        F.sum("played").alias("matches_played"),
+        F.sum("won").alias("wins"),
+        F.sum("drawn").alias("draws"),
+        F.sum("lost").alias("losses"),
+        F.sum("gf").alias("goals_for"),
+        F.sum("ga").alias("goals_against"),
+        (F.sum("gf") - F.sum("ga")).alias("goal_difference"),
+        F.sum("points").alias("total_points"),
+        F.round((F.sum("won") / F.sum("played")) * 100, 2).alias("win_percentage"),
+        F.sum("yellow_cards").alias("total_yellow_cards"),
+        F.sum("red_cards").alias("total_red_cards")
+    )
+    .withColumn(
+        "league_position",
+        F.row_number().over(Window.partitionBy("season").orderBy(F.desc("total_points"), F.desc("goal_difference"), F.desc("goals_for")))
+    )
+)
+
+season_standings.write.format("delta").mode("overwrite").saveAsTable("epl_gold_season_standings")
+print("✅ Gold Layer (Star Schema + Business Standings Mart) ready for Power BI!")
